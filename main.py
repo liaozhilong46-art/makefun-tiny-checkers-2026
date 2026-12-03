@@ -14,7 +14,7 @@ INDEX = {square: index for index, square in enumerate(SQUARES)}
 BLACK, WHITE = 0, 1
 MAN = ("b", "w")
 KING = ("B", "W")
-NODE_BUDGET = 2_000
+NODE_BUDGET = 8_000
 TABLE_CAPACITY = 32_768
 WIN_SCORE = 100_000
 INFINITY = WIN_SCORE + 1
@@ -118,7 +118,7 @@ def capture_paths(board, piece, enemy, path, captured, result):
         result.append(Move(path, captured, piece, crowns(piece, start)))
 
 
-def board_moves(state):
+def board_moves(state, quiet_leaf=False):
     board = state.board
     own = (MAN[state.side], KING[state.side])
     enemy = (MAN[state.side ^ 1], KING[state.side ^ 1])
@@ -128,6 +128,11 @@ def board_moves(state):
         capture_paths(board, piece, enemy, (index,), (), captures)
     if captures:
         return captures
+    if quiet_leaf:
+        for index, piece in pieces:
+            if any(board[end] == "." for end in STEPS[piece][index]):
+                return True
+        return False
     return [
         Move((index, end), (), piece, crowns(piece, end))
         for index, piece in pieces
@@ -152,7 +157,7 @@ def state_key(state):
 
 
 def evaluate(state):
-    score = 0
+    score = pieces = material_margin = 0
     for index, piece in enumerate(state.board):
         if piece == ".":
             continue
@@ -160,9 +165,16 @@ def evaluate(state):
         file = 2 * offset + row % 2
         black = piece in ("b", "B")
         advancement = row if black else 7 - row
-        value = 180 if piece.isupper() else 100 + 2 * advancement
+        pieces += 1
+        material = 180 if piece.isupper() else 100
+        material_margin += material if black else -material
+        value = material if piece.isupper() else material + 2 * advancement
         value += 3 * (2 <= row <= 5 and 2 <= file <= 5)
         score += value if black else -value
+    if state.quiet > 20 and abs(material_margin) >= 100 and pieces <= 6:
+        # Use only the rule's no-capture count. Discount material evenly for both sides.
+        adjusted = abs(material_margin) * (40 - state.quiet) // 20
+        score += (adjusted - abs(material_margin)) * (1 if material_margin > 0 else -1)
     return score if state.side == BLACK else -score
 
 
@@ -193,12 +205,12 @@ class Search:
         self.nodes += 1
         if state.quiet >= 40:
             return 0, None
-        moves = board_moves(state) if root_moves is None else root_moves
+        moves = board_moves(state, quiet_leaf=depth == 0) if root_moves is None else root_moves
         end = terminal(state, moves)
         if end is not None:
             _, winner = end
             return (0 if winner is None else state.plies - self.root_plies - WIN_SCORE), None
-        if depth == 0 and not moves[0].captured:
+        if moves is True or (depth == 0 and not moves[0].captured):
             return evaluate(state), None
 
         key = state_key(state)
