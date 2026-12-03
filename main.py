@@ -1,319 +1,2 @@
-"""English draughts rules and Make.fun HTTP player."""
-
-import json
-import os
-from dataclasses import dataclass
-from urllib.request import Request, urlopen
-
-
-SQUARES = tuple(
-    f"{chr(97 + 2 * (index % 4) + (index // 4) % 2)}{index // 4 + 1}"
-    for index in range(32)
-)
-INDEX = {square: index for index, square in enumerate(SQUARES)}
-BLACK, WHITE = 0, 1
-MAN = ("b", "w")
-KING = ("B", "W")
-NODE_BUDGET = 8_000
-TABLE_CAPACITY = 32_768
-WIN_SCORE = 100_000
-INFINITY = WIN_SCORE + 1
-EXACT, LOWER, UPPER = "exact", "lower", "upper"
-
-
-def geometry():
-    steps, jumps = {}, {}
-    for piece in "bBwW":
-        directions = (-1, 1) if piece.isupper() else ((1,) if piece == "b" else (-1,))
-        steps[piece], jumps[piece] = [], []
-        for square in SQUARES:
-            file, rank = map(ord, square)
-            neighbors, captures = [], []
-            for dr in directions:
-                for df in (-1, 1):
-                    near = INDEX.get(chr(file + df) + chr(rank + dr))
-                    far = INDEX.get(chr(file + 2 * df) + chr(rank + 2 * dr))
-                    if near is not None:
-                        neighbors.append(near)
-                    if far is not None:
-                        captures.append((near, far))
-            steps[piece].append(tuple(neighbors))
-            jumps[piece].append(tuple(captures))
-    return steps, jumps
-
-
-STEPS, JUMPS = geometry()
-
-
-@dataclass(frozen=True, slots=True)
-class Move:
-    path: tuple
-    captured: tuple
-    piece: str
-    crowned: bool
-
-    @property
-    def notation(self):
-        return "".join(SQUARES[index] for index in self.path)
-
-
-def crowns(piece, index):
-    return (piece == "b" and index >= 28) or (piece == "w" and index < 4)
-
-
-@dataclass(slots=True)
-class State:
-    board: list
-    side: int
-    quiet: int
-    plies: int
-    max_plies: int
-
-    @classmethod
-    def parse(cls, position, plies, max_plies):
-        board, side, quiet = position.split()
-        return cls(list(board), MAN.index(side), int(quiet), plies, max_plies)
-
-    @property
-    def position(self):
-        return f"{''.join(self.board)} {MAN[self.side]} {self.quiet}"
-
-    def apply(self, move):
-        previous_quiet = self.quiet
-        self.board[move.path[0]] = "."
-        for index, _ in move.captured:
-            self.board[index] = "."
-        self.board[move.path[-1]] = move.piece.upper() if move.crowned else move.piece
-        self.quiet = 0 if move.captured else previous_quiet + 1
-        self.side ^= 1
-        self.plies += 1
-        return previous_quiet
-
-    def undo(self, move, previous_quiet):
-        self.board[move.path[-1]] = "."
-        self.board[move.path[0]] = move.piece
-        for index, piece in move.captured:
-            self.board[index] = piece
-        self.quiet = previous_quiet
-        self.side ^= 1
-        self.plies -= 1
-
-
-def capture_paths(board, piece, enemy, path, captured, result):
-    start = path[-1]
-    continued = False
-    for middle, end in JUMPS[piece][start]:
-        victim = board[middle]
-        if victim not in enemy or board[end] != ".":
-            continue
-        continued = True
-        board[start], board[middle], board[end] = ".", ".", piece
-        next_path = (*path, end)
-        next_captured = (*captured, (middle, victim))
-        try:
-            capture_paths(board, piece, enemy, next_path, next_captured, result)
-        finally:
-            board[start], board[middle], board[end] = piece, victim, "."
-    if captured and not continued:
-        result.append(Move(path, captured, piece, crowns(piece, start)))
-
-
-def board_moves(state, quiet_leaf=False):
-    board = state.board
-    own = (MAN[state.side], KING[state.side])
-    enemy = (MAN[state.side ^ 1], KING[state.side ^ 1])
-    pieces = [(index, piece) for index, piece in enumerate(board) if piece in own]
-    captures = []
-    for index, piece in pieces:
-        capture_paths(board, piece, enemy, (index,), (), captures)
-    if captures:
-        return captures
-    if quiet_leaf:
-        for index, piece in pieces:
-            if any(board[end] == "." for end in STEPS[piece][index]):
-                return True
-        return False
-    return [
-        Move((index, end), (), piece, crowns(piece, end))
-        for index, piece in pieces
-        for end in STEPS[piece][index]
-        if board[end] == "."
-    ]
-
-
-def terminal(state, moves):
-    """Return (reason, winner), or None during play."""
-    if state.quiet >= 40:
-        return "no_capture", None
-    if not moves:
-        return "no_moves", state.side ^ 1
-    if state.plies >= state.max_plies:
-        return "ply_cap", None
-    return None
-
-
-def state_key(state):
-    return ("".join(state.board), state.side, state.quiet, state.plies, state.max_plies)
-
-
-def evaluate(state):
-    score = pieces = material_margin = 0
-    for index, piece in enumerate(state.board):
-        if piece == ".":
-            continue
-        row, offset = divmod(index, 4)
-        file = 2 * offset + row % 2
-        black = piece in ("b", "B")
-        advancement = row if black else 7 - row
-        pieces += 1
-        material = 180 if piece.isupper() else 100
-        material_margin += material if black else -material
-        value = material if piece.isupper() else material + 2 * advancement
-        value += 3 * (2 <= row <= 5 and 2 <= file <= 5)
-        score += value if black else -value
-    if state.quiet > 20 and abs(material_margin) >= 100 and pieces <= 6:
-        # Use only the rule's no-capture count. Discount material evenly for both sides.
-        adjusted = abs(material_margin) * (40 - state.quiet) // 20
-        score += (adjusted - abs(material_margin)) * (1 if material_margin > 0 else -1)
-    return score if state.side == BLACK else -score
-
-
-@dataclass(frozen=True, slots=True)
-class Entry:
-    depth: int
-    score: int
-    bound: str
-    best: Move
-
-
-class BudgetExhausted(Exception):
-    pass
-
-
-class Search:
-    def __init__(self, root_plies, budget, table_capacity=TABLE_CAPACITY):
-        self.root_plies = root_plies
-        self.budget = budget
-        self.table_capacity = table_capacity
-        self.table = {}
-        self.nodes = 0
-        self.completed_depth = 0
-
-    def negamax(self, state, depth, alpha, beta, root_moves=None, previous_best=None):
-        if self.nodes >= self.budget:
-            raise BudgetExhausted
-        self.nodes += 1
-        if state.quiet >= 40:
-            return 0, None
-        moves = board_moves(state, quiet_leaf=depth == 0) if root_moves is None else root_moves
-        end = terminal(state, moves)
-        if end is not None:
-            _, winner = end
-            return (0 if winner is None else state.plies - self.root_plies - WIN_SCORE), None
-        if moves is True or (depth == 0 and not moves[0].captured):
-            return evaluate(state), None
-
-        key = state_key(state)
-        entry = self.table.get(key)
-        if entry is not None and entry.depth >= depth:
-            if (entry.bound == EXACT
-                or (entry.bound == LOWER and entry.score >= beta)
-                or (entry.bound == UPPER and entry.score <= alpha)):
-                return entry.score, entry.best
-
-        alpha_original = alpha
-        cached_best = entry.best if entry else None
-
-        def order(move):
-            capture_value = sum(180 if piece.isupper() else 100 for _, piece in move.captured)
-            return (move != previous_best, move != cached_best,
-                    -capture_value, not move.crowned, move.path)
-
-        best, best_score = None, -INFINITY
-        for move in sorted(moves, key=order):
-            previous_quiet = state.apply(move)
-            try:
-                reply_score, _ = self.negamax(state, max(0, depth - 1), -beta, -alpha)
-            finally:
-                state.undo(move, previous_quiet)
-            score = -reply_score
-            if score > best_score:
-                best, best_score = move, score
-            alpha = max(alpha, score)
-            if alpha >= beta:
-                break
-
-        if ((entry is not None and depth >= entry.depth)
-            or (entry is None and len(self.table) < self.table_capacity)):
-            bound = UPPER if best_score <= alpha_original else LOWER if best_score >= beta else EXACT
-            self.table[key] = Entry(depth, best_score, bound, best)
-        return best_score, best
-
-    def deepen(self, state, moves):
-        best = moves[0]
-        for depth in range(1, state.max_plies - state.plies + 1):
-            try:
-                score, candidate = self.negamax(state, depth, -INFINITY, INFINITY, moves, best)
-            except BudgetExhausted:
-                break
-            if candidate is None:
-                break
-            best = candidate
-            self.completed_depth = depth
-            if abs(score) >= WIN_SCORE - (state.max_plies - self.root_plies):
-                break
-        return best
-
-
-def choose_move(state, official_moves):
-    candidates = sorted(official_moves)
-    if len(candidates) == 1:
-        return candidates[0]
-    by_notation = {move.notation: move for move in board_moves(state)}
-    moves = [by_notation[text] for text in candidates if text in by_notation]
-    if len(moves) < 2:
-        return moves[0].notation if moves else candidates[0]
-    best = Search(state.plies, NODE_BUDGET).deepen(state, moves)
-    # Use the string supplied by the server for the full path.
-    return candidates[candidates.index(best.notation)]
-
-
-def next_request(response):
-    match response["status"]:
-        case "done":
-            return None
-        case "over":
-            return "/game", {}
-        case "your_move":
-            state = State.parse(response["position"], response["plies"], response["max_plies"])
-            move = choose_move(state, response["legal_moves"])
-            return "/move", {"game": response["game"], "move": move}
-        case status:
-            raise RuntimeError(f"Unexpected game status: {status!r}")
-
-
-def play(post):
-    request = "/game", {}
-    while request is not None:
-        response = post(*request)
-        request = next_request(response)
-    return response
-
-
-def main():
-    base_url = os.environ["MAKEFUN_ENV_URL"].rstrip("/")
-
-    def post(route, payload):
-        request = Request(
-            base_url + route,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urlopen(request) as response:
-            return json.load(response)
-
-    play(post)
-
-
-if __name__ == "__main__":
-    main()
+#coding:l1
+import lzma;exec(lzma.decompress('\x000\0\0å(\0\0\0\0\0\0\0hÌÃX?ÚRhç&8ì6ÍÒ¼öœ+ÏL’”ğÍSË¿â(u‹Vèœ{Œq¬<‘„-¤>Xõ°“DşrO°´önÅµ#ç d…;¯pH1ÙÈdÈÖÚ.<¶Òò¯4Š6ÉaÂ-ß¸J*XØ¡˜x‘ò¸Ea¶\0	`‡Â4$!^^wænQ˜Ìízjyj-]šE(¸"ş,ÎêÎ·®£%ÏgÃcÌA†èS§K³•ıÇû?\\ßnW’??fEX&·êcy*‚ÁÏ´"]-áEV÷ºOyïÕ+c!¨ÌÒÈõâ0¼Nk„go¼ïÒåB÷Ãº3pÃŒj!«øş»¢sE\0UUüF¢@sïŞórûÑmZ¨»(ÖQf‚&ÇİìHrüG¨Ë88&[ÿ8ìâ^K#Aİ<ä$F{·èXÆÍXp‹T<6´˜´Û…$ˆš<¦.íÏ#¦©š‡Ç“\rÃŸ¶N‚ùÔˆ÷ôf§Ìaq 6†rar—)PŸ½F»M?³ÃoS±H]Wñ6¾;H÷ÄÃ p;áX…E\n•³5X×F2¤l2ÓµM²2Z1Èë¨+s„Ò®× Uô&÷³=¶Ã—íìfÂ ¿{7‚¹§Ù¼ˆSõ	Ñîi²:şS%Yƒo­”.Œˆ*d—h5Ön¹y9RîL]JæK§+‡“[¾§@Q~/IiYVğÉoŒğş‚\0g§]€’è=á\0µÉRÍF…BR9}ARÛïQ*|\'ñ¢¸^=™±IäñW.iV?a¶;ğ\nnºĞ7ª.!3òËSÀyŞY>¸úzJ¢•ÿ9²×mOæûb¶÷|îfEuğ]V3‰©à/Ğß…Í¢&¼Z7}Í˜Œf¯ÈÛeì¸XûÙ­ª÷æ	\0ç™X( ²{i>©›€·g{È5aöäu¡ÛL\'Éø*‚‘óGá‚›ï)R&ùV“²ÚDØÌ\\ ]î¾YRuª7×|x¡Kï0œ9ÉÒÉ)pkPÓRœÍÆÈù” v@hât»[VÜáJÏ<Pëü¸Æj€‹ÄxæixÌ[ÀŠªRE((ä¾zb}z®‘Ï#U4ô=ŠBpÂŞüàÎÍŒ¦W4+r:ÿ~¹Ó¡ò\nvòò•êãõ¨¡¾Êñ¼{’Cò’êK;€£4æE0šR¼ø.Õ_} ƒÄ¨ÉËgôäj†…(˜Ö`Ye×r5Ûõätşá&tnqÏÓˆÎ/xíAà®z /NX¼cÜºõïM£éşä$H@ÒxßúÁ‘Ğ‹bÁÃµÊ·É"q_C7Ky*Ğ:æ#ÔM«yŒ‰Áß®ë…Ú‡Š¨¢@{ÃCÉu›Ğ52ODJG¯ÍÍÀ ¾‹D3 üıwg"LWtáŞâäŸ“õõÿ\'˜vHÔÓÎà²|0]+@¬à9PÇ¾»w›ø¡ïjvZWkƒ7‰¾à™¹P‡EõuSIHøí	¿ºX™ò3f\rÎr37sİÛ\n÷,6oÃ2ô@7Yç]@ºCt‘ÿ^aêØ¬°ÈÁ¼‡³³óW0Újs€nzÖƒõğ\0d¦ hùªõ,ÌÙš4Æ‚ÈPÛÂ$`½ÙŞ3ÎÖxºg¾şõİ»á<ìn"!·”\'âøIÃ ¢Ô]ÁY3?*ª±‡²Ş\nU±*Ğ;"c6¬úö4¡»ÿøSqhUÙïI˜âÏÇ2 áÖƒüG“šiM‚§<]«Ñ*Ãº*@B&(YÓø_©óŠ‘pl\'G†f›í‘†\n]Ìåo=3JŒ\'Üf Öüsìvpôİ¬ÿ˜Ù¨§ofQò—½…¹QKôøû §Arñæ°ñ:íÛªa2+©+ôÆ¯7CƒÕò#@0y}%áNãj‚’Œô/\0ù»F¬7•Gÿƒè®·¶¸ı	¸ÌDq6ÇšJ¦¸*8ËÀsH(€¤“ÎR¡‡#\nõÙ^uIôcœÖ„bñ7©É±Áò6Q`Å¸æÎ=æ9[Şs	ã%\\Kk¢_TÌ-!ùÕŸŠ­_¦€åÂ#pÚ×a4õœ~”¶Òï±÷us}4sÜÀJ¶Çr7ñÂZõïÍWo]j€±ÔõşÆÆ¸~<B>«Í6²b™z1d¹ç+­Üy¯x2\nï¹úq4†Mº|Ø¸¢õÖªêóe{g¥—ù¢wøbnˆJË‡Ûy!¡|ºùŒLÿ€)Åƒÿ©®™KnóºyeOw.Å8X÷z×Uøt7/ëA*Òˆ‚õœ*5÷K¨Í;\0§=vÇ{Mö;!j$$ö§÷X¼b¶»¨øF¢PæS?ìï(@ÎN\\¥´t¬“†áŒÜ÷ßÿ>·ÏjÒçj\'²\\ìºhÉïIŠÂ¦Æ@E{§‰¸°,ÄB\'¤\'oÿÓF3›#T÷Ë1DÄŠy³´áCõaÈß¯Ãmº;Ç)	¸Y|áÎjı•Å‹ïkÉ=\nqn¹¸³6Qî÷?#|š¤\0ÎÕL|™›L{Uèw«EÌö‹ˆŞ¦Ç†ü…À°__¿µ<ZÄ.ÓŸK®%ò¢fwªIiQÙ gI÷Ò€@{¿H½_ÙeM™LĞ¾#(,3Rp6Ü ú´8z£nnõàù±ùçUr‹*7§?ü×*Ul—Kn59¿Ô@DÁ˜tÎp¾˜ª{h„Ví ö1‘ˆjk»H	æ6Tİ«üSa*<Ó\'mÒƒmÃ¡EPC:D3¡½—¥q(Õ”*(VHç…¸VŒíâ³’Â«¯Ä_Ùúé¤Z­|^A•\\àÇ%dÚ3‡!a¦áÃ–$LEf+*˜OéúËšh‡Ä";øYVğÖ{ş@NàsóYª	ˆ­‰VLC½è÷]IÒgÕ±²²òÊğåRŠèpã›°¢[ù!JŸ¢B\\‡‚ÌÒç­ÅéàÉÌìbS‡âİˆÏ=>§œBƒV:ªQ­1üV˜7öİKÕ 2°;;’(3†bó>OÚ›" WÁ);Â,hk!{×–:,¿n„ôˆ,H[<4D0àßÌÍAcå³PÈ~ââ“ór…’^Å‹€çrêdÊ¾W)+°K¾_…•="¼]d§Ç–ĞÏS§(Nˆë5è¿¸\0VlÌEñ³ÌB­¡Èº›xæ‡”Sl«"R¡ še=iíÛ6RºÇm2ÇÊ¬ÈK«ÿwiğR¸¡HÆ5C[cÍŞH´©îEo<ö¿]•\\BÑì²#ëÎ„ÆƒÀÄØ4j4¦@#‚ö®­KzÆKÔæ>oã#\n²j=/p¨‡\r\n«C­Úá„s¥G Ÿ´i\r\0~CµÓRB{bğbG^°ˆv¨WaÂzâî±ÈvÀÑn¯Bù7?¦$ÛøeNìöòÒ’PoÄëMä– L³ü~˜]¾/œÂ	òˆïb†ì­Æˆrû¸m9øCò2¹2*Ğdl6Àr‘%‹\\$¦°bb…ØmÀZ/Ğê6Ûn>‚4bB£t/±"áñºÎ8{úU>ã{î³–™ ×ßóü†2$ïæ˜Ì¹š<ñ´r!¨;ó–·¹ƒY"Í?{ÒÑNï•\\V``4è“ŸøÕ›ı¼ÊŸÕCä‹´\n4<ÚøbGË×Bñ¹ŠJd£®kõ,Ù??¢£÷¶ídÚ¥ı;f íÀíóÍœ™X1fİ•\\pÌ×Z1=µ)K8ƒw$_tVŞND3sYg²œzë‘ÕVÎ`c2cÄef „[8ºV~+Èj‡‘4–ŞÏ¤Œ÷ET«¸@ÑÍ#‡©Q!ø™ÿà>¬ñ‡áp¶Ã>¾i£Z;Oaã×cÈŞ‘†Şºë†´·*8S;İo|©ŠÎìHŠÆáúæ]d ÖĞÖ`^¨ö¡3ÆÀiş*-h¯V>YóŸ×P¥ ®!Íà«aZ¼¸qº{âM©¼Io3ç¡×Öè@r"”Õ§2·oä¯âq€f?Â?¹C`p’¢ÂÊŞ’kI\rQ”AÚ?æpjJwß7\0Ñä²¯ó#çÎÉpajÈ¢/İVxEÉ_ÕE2ÂyˆéešîÛ÷áÔW ˆÕ3ÏEDØmç*ä°²Î ™"­c„R…­;a\n¤şV?w7:Z`ûDRõ”RãùXøùD–0FØØdò(UIN\\…±(é›B¨ÅGjBà‚İâ®÷zÒ’mäÏEãMyw×aÓj²lÃNx€{$ÔS7ºIëãïß—Û¹1MĞ:£¼Åfvu#v§æ\\õüÖëQÍš¡¨˜eØˆ›ã±k]u@›ò¤<(·"h{¹\0ìjÌúài[~…ˆÖİ!FµÔEü™¿„*jø—<'.encode('l1')))
