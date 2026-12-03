@@ -14,6 +14,11 @@ INDEX = {square: index for index, square in enumerate(SQUARES)}
 BLACK, WHITE = 0, 1
 MAN = ("b", "w")
 KING = ("B", "W")
+NODE_BUDGET = 2_000
+TABLE_CAPACITY = 32_768
+WIN_SCORE = 100_000
+INFINITY = WIN_SCORE + 1
+EXACT, LOWER, UPPER = "exact", "lower", "upper"
 
 
 def geometry():
@@ -142,11 +147,123 @@ def terminal(state, moves):
     return None
 
 
+def state_key(state):
+    return ("".join(state.board), state.side, state.quiet, state.plies, state.max_plies)
+
+
+def evaluate(state):
+    score = 0
+    for index, piece in enumerate(state.board):
+        if piece == ".":
+            continue
+        row, offset = divmod(index, 4)
+        file = 2 * offset + row % 2
+        black = piece in ("b", "B")
+        advancement = row if black else 7 - row
+        value = 180 if piece.isupper() else 100 + 2 * advancement
+        value += 3 * (2 <= row <= 5 and 2 <= file <= 5)
+        score += value if black else -value
+    return score if state.side == BLACK else -score
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    depth: int
+    score: int
+    bound: str
+    best: Move
+
+
+class BudgetExhausted(Exception):
+    pass
+
+
+class Search:
+    def __init__(self, root_plies, budget, table_capacity=TABLE_CAPACITY):
+        self.root_plies = root_plies
+        self.budget = budget
+        self.table_capacity = table_capacity
+        self.table = {}
+        self.nodes = 0
+        self.completed_depth = 0
+
+    def negamax(self, state, depth, alpha, beta, root_moves=None, previous_best=None):
+        if self.nodes >= self.budget:
+            raise BudgetExhausted
+        self.nodes += 1
+        if state.quiet >= 40:
+            return 0, None
+        moves = board_moves(state) if root_moves is None else root_moves
+        end = terminal(state, moves)
+        if end is not None:
+            _, winner = end
+            return (0 if winner is None else state.plies - self.root_plies - WIN_SCORE), None
+        if depth == 0 and not moves[0].captured:
+            return evaluate(state), None
+
+        key = state_key(state)
+        entry = self.table.get(key)
+        if entry is not None and entry.depth >= depth:
+            if (entry.bound == EXACT
+                or (entry.bound == LOWER and entry.score >= beta)
+                or (entry.bound == UPPER and entry.score <= alpha)):
+                return entry.score, entry.best
+
+        alpha_original = alpha
+        cached_best = entry.best if entry else None
+
+        def order(move):
+            capture_value = sum(180 if piece.isupper() else 100 for _, piece in move.captured)
+            return (move != previous_best, move != cached_best,
+                    -capture_value, not move.crowned, move.path)
+
+        best, best_score = None, -INFINITY
+        for move in sorted(moves, key=order):
+            previous_quiet = state.apply(move)
+            try:
+                reply_score, _ = self.negamax(state, max(0, depth - 1), -beta, -alpha)
+            finally:
+                state.undo(move, previous_quiet)
+            score = -reply_score
+            if score > best_score:
+                best, best_score = move, score
+            alpha = max(alpha, score)
+            if alpha >= beta:
+                break
+
+        if ((entry is not None and depth >= entry.depth)
+            or (entry is None and len(self.table) < self.table_capacity)):
+            bound = UPPER if best_score <= alpha_original else LOWER if best_score >= beta else EXACT
+            self.table[key] = Entry(depth, best_score, bound, best)
+        return best_score, best
+
+    def deepen(self, state, moves):
+        best = moves[0]
+        for depth in range(1, state.max_plies - state.plies + 1):
+            try:
+                score, candidate = self.negamax(state, depth, -INFINITY, INFINITY, moves, best)
+            except BudgetExhausted:
+                break
+            if candidate is None:
+                break
+            best = candidate
+            self.completed_depth = depth
+            if abs(score) >= WIN_SCORE - (state.max_plies - self.root_plies):
+                break
+        return best
+
+
 def choose_move(state, official_moves):
-    by_notation = {move.notation: move for move in board_moves(state)}
     candidates = sorted(official_moves)
-    # The server remains authoritative even if its list differs from ours.
-    return next((text for text in candidates if text in by_notation), candidates[0])
+    if len(candidates) == 1:
+        return candidates[0]
+    by_notation = {move.notation: move for move in board_moves(state)}
+    moves = [by_notation[text] for text in candidates if text in by_notation]
+    if len(moves) < 2:
+        return moves[0].notation if moves else candidates[0]
+    best = Search(state.plies, NODE_BUDGET).deepen(state, moves)
+    # Use the string supplied by the server for the full path.
+    return candidates[candidates.index(best.notation)]
 
 
 def next_request(response):
